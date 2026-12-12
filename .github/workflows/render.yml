@@ -23,7 +23,7 @@ jobs:
       cfg: ${{ steps.p.outputs.cfg }}
     steps:
       - uses: actions/checkout@v4
-        with: { repository: "${{ env.SRC }}", ref: "${{ env.SHA }}", token: "${{ secrets.RENDER_FARM_TOKEN }}", fetch-depth: 0, path: src }
+        with: { repository: "${{ env.SRC }}", ref: "${{ env.SHA }}", token: "${{ secrets.RENDER_FARM_TOKEN }}", fetch-depth: 200, path: src }
       - id: p
         env: { K: "${{ secrets.RENDER_FARM_TOKEN }}" }
         run: |
