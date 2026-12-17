@@ -1,0 +1,78 @@
+name: post
+# Posting runner for a private repository (public repositories get standard runners free). It checks out that
+# repository's main branch with RENDER_FARM_TOKEN and runs its own posting code, which keeps the queue, the ledgers
+# and every rule. This log prints only one status word per step: the full log goes to a branch of the private
+# repository. A dry run posts nothing and changes nothing on main.
+on:
+  schedule:
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: check the keys and plan the queue, post nothing"
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: post
+  cancel-in-progress: false
+env:
+  SRC: anglerequip/youtube
+  DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC }}
+          ref: main
+          token: ${{ secrets.RENDER_FARM_TOKEN }}
+          path: src
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /factory/
+            /content/
+            /autopilot_queue*/
+            /autopilot_held/*.json
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: setup
+        run: pip install -q "google-api-python-client>=2.100" "google-auth>=2.23" "google-auth-oauthlib>=1.1" "requests>=2.31" tzdata > /tmp/pip.log 2>&1 || { echo "setup failed"; exit 1; }
+      - name: post
+        working-directory: src
+        env:
+          YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
+          FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
+          FACEBOOK_PAGE_TOKEN: ${{ secrets.FACEBOOK_PAGE_TOKEN }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_TIKTOK_CHANNEL_ID: ${{ vars.BUFFER_TIKTOK_CHANNEL_ID }}
+          BUFFER_INSTAGRAM_CHANNEL_ID: ${{ vars.BUFFER_INSTAGRAM_CHANNEL_ID }}
+        run: |
+          rc=0
+          if [ -f factory/autopilot/farm_post.sh ]; then bash factory/autopilot/farm_post.sh > /tmp/post.log 2>&1 || rc=$?
+          else echo "the source repository has no farm_post.sh yet" > /tmp/post.log; rc=1; fi
+          grep '^STATUS ' /tmp/post.log | cut -d' ' -f2- || true
+          echo "$rc" > /tmp/rc
+      - name: keep the full log private
+        if: always()
+        working-directory: src
+        run: |
+          [ -f factory/autopilot/farm_post.sh ] || exit 0
+          bash factory/autopilot/farm_post.sh --push-log /tmp/post.log > /tmp/push.log 2>&1 || echo "log push failed"
+          exit "$(cat /tmp/rc 2>/dev/null || echo 1)"
+      - name: keepalive
+        # GitHub turns a public repository's schedule off after 60 days without a commit
+        if: always() && env.DRY == ''
+        run: |
+          git init -q k && cd k && git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "${{ github.ref_name }}" && git checkout -q FETCH_HEAD
+          last=$(git log -1 --format=%ct); now=$(date +%s)
+          [ $((now - last)) -lt $((40 * 86400)) ] && exit 0
+          date -u +%Y-%m-%d > .keepalive
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qam keepalive 2>/dev/null \
+            || { git add .keepalive && git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm keepalive; }
+          git push -q origin "HEAD:${{ github.ref_name }}" && echo "keepalive"
