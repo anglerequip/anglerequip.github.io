@@ -25,7 +25,7 @@ on:
 permissions:
   contents: write
   actions: read
-run-name: ${{ (inputs.at || github.event.schedule == '10 12 * * *' || github.event.schedule == '50 15 * * *') && 'post held' || 'post' }}
+run-name: ${{ (inputs.at || github.event.schedule == '10 12 * * *' || github.event.schedule == '50 15 * * *') && format('post held {0}', inputs.at || (github.event.schedule == '10 12 * * *' && '17:51') || '19:20 21:31') || 'post' }}
 concurrency:
   group: ${{ (inputs.at || github.event.schedule == '10 12 * * *' || github.event.schedule == '50 15 * * *') && format('post-held-{0}', github.run_id) || 'post' }}
   cancel-in-progress: false
@@ -80,7 +80,7 @@ jobs:
           working() {   # working <run title>: how many other runs with that title have a machine now
             local n=0 ids id
             ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/post.yml/runs?per_page=30" \
-              --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID and .display_title == \"$1\") | .id") || return 1
+              --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID and (.display_title | test(\"$1\"))) | .id") || return 1
             for id in $ids; do
               n=$((n + $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq '[.jobs[] | select(.status == "in_progress")] | length'))) || return 1
             done
@@ -88,11 +88,16 @@ jobs:
           }
           if [ -z "$AT" ]; then
             if [ -z "$DRY" ]; then
-              n=$(working "post held") || { echo "could not check for a held run, nothing posted"; exit 0; }
+              n=$(working "^post held") || { echo "could not check for a held run, nothing posted"; exit 0; }
               [ "$n" = 0 ] || { echo "a held run does the posting"; exit 0; }
             fi
             once; exit 0
           fi
+          # two held runs for the same times (the timer and a start by hand): the one that got its machine first does the work
+          first=$({ echo "$GITHUB_RUN_ID"; gh api "repos/$GITHUB_REPOSITORY/actions/workflows/post.yml/runs?per_page=30" \
+              --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID and .display_title == \"post held $AT\") | .id"; } \
+            | while read -r id; do gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq ".jobs[] | select(.status == \"in_progress\") | \"\(.started_at) $id\""; done | sort | head -1 | cut -d' ' -f2)
+          [ -z "$first" ] || [ "$first" = "$GITHUB_RUN_ID" ] || { echo "another held run has these times"; exit 0; }
           begin=$(date +%s); last=$((begin + 345 * 60)); caught_up=
           for t in $AT; do
             due=$(date -u -d "$t" +%s)
@@ -102,7 +107,7 @@ jobs:
             fi
             [ "$due" -le "$last" ] || { echo "$t is too far ahead for this run"; continue; }
             while [ "$(date +%s)" -lt "$due" ]; do sleep 20; done
-            for i in $(seq 40); do n=$(working post) || n=1; [ "$n" = 0 ] && break; sleep 20; done
+            for i in $(seq 40); do n=$(working "^post\$") || n=1; [ "$n" = 0 ] && break; sleep 20; done
             git fetch -q --depth 1 origin main > /tmp/fetch.log 2>&1 && git reset -q --hard FETCH_HEAD || echo "could not refresh the queue"
             echo "held run at $(date -u +%H:%M)"
             once
