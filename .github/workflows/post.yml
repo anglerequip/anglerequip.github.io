@@ -75,8 +75,8 @@ jobs:
             grep '^STATUS ' /tmp/post.log | cut -d' ' -f2- || true
             echo "$rc" > /tmp/rc
           }
-          # Never two posting runs at once: an ordinary run leaves the work to a held run that has its machine,
-          # and a held run waits for an ordinary run that is already posting.
+          # Never two posting runs at once: an ordinary run leaves the work to a held run that posts within 55 minutes
+          # (or started to in the last 55, its own time limit is 50), and a held run waits for an ordinary run that is posting.
           working() {   # working <run title>: how many other runs with that title have a machine now
             local n=0 ids id
             ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/post.yml/runs?per_page=30" \
@@ -86,10 +86,27 @@ jobs:
             done
             echo "$n"
           }
+          soon() {   # how many times of held runs that have a machine lie within 55 minutes from now
+            local n=0 runs id times t gap got due
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/post.yml/runs?per_page=30" \
+              --jq '.workflow_runs[] | select(.status != "completed" and (.display_title | test("^post held"))) | "\(.id) \(.display_title | sub("^post held "; ""))"') || return 1
+            while read -r id times; do
+              [ -n "$id" ] || continue
+              got=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq '[.jobs[] | select(.status == "in_progress") | .started_at][0] // ""') || return 1
+              [ -n "$got" ] || continue
+              got=$(date -u -d "$got" +%s)
+              for t in $times; do
+                due=$(date -u -d "$t" +%s); [ "$due" -ge "$got" ] || due=$got      # a late machine posts when it arrives
+                gap=$((due - $(date +%s)))
+                if [ "${gap#-}" -lt 3300 ]; then n=$((n + 1)); fi
+              done
+            done <<< "$runs"
+            echo "$n"
+          }
           if [ -z "$AT" ]; then
             if [ -z "$DRY" ]; then
-              n=$(working "^post held") || { echo "could not check for a held run, nothing posted"; exit 0; }
-              [ "$n" = 0 ] || { echo "a held run does the posting"; exit 0; }
+              n=$(soon) || { echo "could not check for a held run, nothing posted"; exit 0; }
+              [ "$n" = 0 ] || { echo "a held run posts within the hour"; exit 0; }
             fi
             once; exit 0
           fi
