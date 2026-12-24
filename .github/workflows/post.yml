@@ -9,24 +9,34 @@ on:
     - cron: "37 13 * * *"
     - cron: "52 18 * * *"
     - cron: "52 0 * * *"
+    # held runs: they take a machine hours ahead and post at a set minute, so a long render cannot make a post late
+    - cron: "10 12 * * *"
+    - cron: "50 15 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Dry run: check the keys and plan the queue, post nothing"
         type: boolean
         default: true
+      at:
+        description: "Held run: UTC times to post at, like 17:51 21:31 (at most 5 h 45 min ahead)"
+        type: string
+        default: ""
 permissions:
   contents: write
+  actions: read
+run-name: ${{ (inputs.at || github.event.schedule == '10 12 * * *' || github.event.schedule == '50 15 * * *') && 'post held' || 'post' }}
 concurrency:
-  group: post
+  group: ${{ (inputs.at || github.event.schedule == '10 12 * * *' || github.event.schedule == '50 15 * * *') && format('post-held-{0}', github.run_id) || 'post' }}
   cancel-in-progress: false
 env:
   SRC: anglerequip/youtube
+  AT: ${{ inputs.at || (github.event.schedule == '10 12 * * *' && '17:51') || (github.event.schedule == '50 15 * * *' && '19:20 21:31') || '' }}
   DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
         with:
@@ -49,6 +59,7 @@ jobs:
       - name: post
         working-directory: src
         env:
+          GH_TOKEN: ${{ github.token }}
           YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
           FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
           FACEBOOK_PAGE_TOKEN: ${{ secrets.FACEBOOK_PAGE_TOKEN }}
@@ -57,16 +68,52 @@ jobs:
           BUFFER_TIKTOK_CHANNEL_ID: ${{ vars.BUFFER_TIKTOK_CHANNEL_ID }}
           BUFFER_INSTAGRAM_CHANNEL_ID: ${{ vars.BUFFER_INSTAGRAM_CHANNEL_ID }}
         run: |
-          rc=0
-          if [ -f factory/autopilot/farm_post.sh ]; then bash factory/autopilot/farm_post.sh > /tmp/post.log 2>&1 || rc=$?
-          else echo "the source repository has no farm_post.sh yet" > /tmp/post.log; rc=1; fi
-          grep '^STATUS ' /tmp/post.log | cut -d' ' -f2- || true
-          echo "$rc" > /tmp/rc
+          once() {
+            rc=0
+            if [ -f factory/autopilot/farm_post.sh ]; then timeout 3000 bash factory/autopilot/farm_post.sh > /tmp/post.log 2>&1 || rc=$?
+            else echo "the source repository has no farm_post.sh yet" > /tmp/post.log; rc=1; fi
+            grep '^STATUS ' /tmp/post.log | cut -d' ' -f2- || true
+            echo "$rc" > /tmp/rc
+          }
+          # Never two posting runs at once: an ordinary run leaves the work to a held run that has its machine,
+          # and a held run waits for an ordinary run that is already posting.
+          working() {   # working <run title>: how many other runs with that title have a machine now
+            local n=0 ids id
+            ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/post.yml/runs?per_page=30" \
+              --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID and .display_title == \"$1\") | .id") || return 1
+            for id in $ids; do
+              n=$((n + $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq '[.jobs[] | select(.status == "in_progress")] | length'))) || return 1
+            done
+            echo "$n"
+          }
+          if [ -z "$AT" ]; then
+            if [ -z "$DRY" ]; then
+              n=$(working "post held") || { echo "could not check for a held run, nothing posted"; exit 0; }
+              [ "$n" = 0 ] || { echo "a held run does the posting"; exit 0; }
+            fi
+            once; exit 0
+          fi
+          begin=$(date +%s); last=$((begin + 345 * 60)); caught_up=
+          for t in $AT; do
+            due=$(date -u -d "$t" +%s)
+            if [ "$due" -le "$(date +%s)" ]; then      # the machine came late: post at once, one time for all missed times
+              [ -z "$caught_up" ] || continue
+              caught_up=1
+            fi
+            [ "$due" -le "$last" ] || { echo "$t is too far ahead for this run"; continue; }
+            while [ "$(date +%s)" -lt "$due" ]; do sleep 20; done
+            for i in $(seq 40); do n=$(working post) || n=1; [ "$n" = 0 ] && break; sleep 20; done
+            git fetch -q --depth 1 origin main > /tmp/fetch.log 2>&1 && git reset -q --hard FETCH_HEAD || echo "could not refresh the queue"
+            echo "held run at $(date -u +%H:%M)"
+            once
+            bash factory/autopilot/farm_post.sh --push-log /tmp/post.log > /tmp/push.log 2>&1 || echo "log push failed"
+          done
       - name: keep the full log private
         if: always()
         working-directory: src
         run: |
           [ -f factory/autopilot/farm_post.sh ] || exit 0
+          [ -f /tmp/post.log ] || exit 0   # another run did the posting
           bash factory/autopilot/farm_post.sh --push-log /tmp/post.log > /tmp/push.log 2>&1 || echo "log push failed"
           exit "$(cat /tmp/rc 2>/dev/null || echo 1)"
       - name: keepalive
