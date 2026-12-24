@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 20
+      max-parallel: 16   # of the 20 free machines; the rest stay open for other runs
       matrix:
         c: ${{ fromJson(needs.plan.outputs.chunks) }}
     steps:
