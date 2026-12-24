@@ -39,7 +39,7 @@ jobs:
   render:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 16   # of the 20 free machines; the rest stay open for other runs
@@ -54,21 +54,33 @@ jobs:
         run: |
           if [ -f src/scripts/render/setup.sh ]; then bash src/scripts/render/setup.sh 3d > /tmp/setup.log 2>&1 || { tail -5 /tmp/setup.log; exit 1; }
           else sudo apt-get update -q && sudo apt-get install -y -q libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 libxi6 libxkbcommon0 libsm6 >/dev/null && pip install -q bpy==5.2.5; fi
+      # stops itself before the job limit, so the frames that are done are kept and only the rest has to go again
       - name: render frames ${{ matrix.c.a }}-${{ matrix.c.b }}
+        id: r
         env: { K: "${{ secrets.RENDER_FARM_TOKEN }}", CFG: "${{ needs.plan.outputs.cfg }}" }
         run: |
           echo "$CFG" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:K > /tmp/cfg && . /tmp/cfg
           echo "::add-mask::$skit"
           R=$PWD/src/skits
-          python3 $R/src/tools/blender/omega/skit.py -- --fps $fps --step $step \
+          rc=0
+          timeout -k 60 320m python3 $R/src/tools/blender/omega/skit.py -- --fps $fps --step $step \
             --scene $R/scenes/$skit.py --timeline $R/voice/$skit/timeline.json --out $PWD/out --pct $pct \
-            --samples $samples --frames ${{ matrix.c.a }},${{ matrix.c.b }} > /tmp/render.log 2>&1 || { echo "render failed (log kept private)"; exit 1; }
+            --samples $samples --frames ${{ matrix.c.a }},${{ matrix.c.b }} > /tmp/render.log 2>&1 || rc=$?
+          if [ $rc = 124 ] || [ $rc = 137 ]; then
+            echo "short=yes" >> "$GITHUB_OUTPUT"
+            N=$(ls -t out/frames | head -1); [ -n "$N" ] || { echo "out of time before the first frame"; exit 1; }
+            rm -f "out/frames/$N"   # it may be half written
+          elif [ $rc != 0 ]; then echo "render failed (log kept private)"; exit 1; fi
           echo "frames: $(ls out/frames | wc -l)"
           tar -C out/frames -cf - . | openssl enc -aes-256-cbc -pbkdf2 -pass env:K -out chunk.enc
       - uses: actions/upload-artifact@v4
         with: { name: "c-${{ matrix.c.a }}", path: chunk.enc, retention-days: 1, compression-level: 0 }
+      - name: say so when time ran out
+        if: steps.r.outputs.short == 'yes'
+        run: echo "out of time, the finished frames are saved and the rest is missing"; exit 1
   pack:
     needs: [plan, render]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}   # also when a chunk failed: frames.txt says which frames are there
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

@@ -1,0 +1,45 @@
+name: repack
+# Collects the finished chunks of an earlier render run (kept for one day) and pushes them to the branch that asked,
+# for a run whose own pack step never ran. Give the same ref and sha as that run.
+on:
+  workflow_dispatch:
+    inputs:
+      ref: { description: "branch in the source repository", required: true }
+      sha: { description: "commit that run rendered", required: true }
+      run_id: { description: "id of the render run", required: true }
+permissions:
+  contents: read
+  actions: read
+env:
+  SRC: anglerequip/youtube
+  REF: ${{ inputs.ref }}
+  SHA: ${{ inputs.sha }}
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.SRC }}", ref: "${{ env.REF }}", token: "${{ secrets.RENDER_FARM_TOKEN }}", fetch-depth: 200, path: src }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: setup
+        run: |
+          if [ -f src/scripts/render/setup.sh ]; then bash src/scripts/render/setup.sh > /tmp/setup.log 2>&1 || { tail -5 /tmp/setup.log; exit 1; }
+          else sudo apt-get update -q && sudo apt-get install -y -q ffmpeg >/dev/null; fi
+      - uses: actions/download-artifact@v4
+        with: { pattern: "c-*", path: enc, run-id: "${{ inputs.run_id }}", github-token: "${{ github.token }}" }
+      - name: pack and push
+        env: { K: "${{ secrets.RENDER_FARM_TOKEN }}" }
+        run: |
+          git -C src checkout -q "$SHA" && (cd src && python3 skits/v2/cloud_plan2.py | grep -v '^chunks=' > /tmp/cfg) && . /tmp/cfg
+          git -C src checkout -q "$REF"
+          echo "::add-mask::$skit"
+          mkdir -p frames && for f in enc/*/chunk.enc; do openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K -in "$f" | tar -C frames -xf -; done
+          cd src && D=skits/renders/$skit && mkdir -p $D
+          ls ../frames | sed 's/^f0*//; s/\.png$//' | sort -n > $D/frames.txt
+          echo "frames: $(wc -l < $D/frames.txt)"
+          ffmpeg -y -loglevel error -framerate 60 -pattern_type glob -i '../frames/f*.png' -c:v libx264 -preset slow -crf 12 -pix_fmt yuv444p $D/3d.mp4
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add $D && git commit -q -m "Sketch v2 render: $skit 3D frames"
+          for i in 1 2 3 4; do git pull -q --rebase origin "$REF" && git push -q origin "HEAD:$REF" && break; sleep 10; done
