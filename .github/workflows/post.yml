@@ -65,6 +65,10 @@ jobs:
           FACEBOOK_PAGE_TOKEN: ${{ secrets.FACEBOOK_PAGE_TOKEN }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
+          # the Swedish accounts have their own keys; swedish_post.py checks which account each one opens
+          YOUTUBE_TOKEN_JSON_SE: ${{ secrets.YOUTUBE_TOKEN_JSON_SE }}
+          FACEBOOK_PAGE_ID_SE: ${{ secrets.FACEBOOK_PAGE_ID_SE }}
+          FACEBOOK_PAGE_TOKEN_SE: ${{ secrets.FACEBOOK_PAGE_TOKEN_SE }}
           BUFFER_TIKTOK_CHANNEL_ID: ${{ vars.BUFFER_TIKTOK_CHANNEL_ID }}
           BUFFER_INSTAGRAM_CHANNEL_ID: ${{ vars.BUFFER_INSTAGRAM_CHANNEL_ID }}
         run: |
